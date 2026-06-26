@@ -68,7 +68,9 @@
 
     // When the compactor-scheduler is enabled, autoscale compactors based on the estimated time to
     // drain the scheduler queue instead of CPU utilization.
-    autoscaling_compactor_scheduler_drain_enabled: $._config.compactor_scheduler_enabled && $._config.autoscaling_compactor_enabled,
+    // Use std.get so autoscaling.libsonnet stays self-contained when imported without
+    // compactor-scheduler.libsonnet (e.g. an alertmanager-only deployment).
+    autoscaling_compactor_scheduler_drain_enabled: std.get($._config, 'compactor_scheduler_enabled', false) && $._config.autoscaling_compactor_enabled,
     autoscaling_compactor_scheduler_drain_target_seconds: 3600,
     // Lookback window for the rate-based processing-speed estimates that drive the drain-time autoscaler.
     autoscaling_compactor_scheduler_estimation_lookback: '3h',
