@@ -6,7 +6,6 @@
   local volumeMount = $.core.v1.volumeMount,
 
   _config+:: {
-    compactor_scheduler_enabled: false,
     compactor_scheduler_data_disk_size: '10Gi',
     compactor_scheduler_data_disk_class: 'standard',
     compactor_scheduler_planning_interval: '30m',
