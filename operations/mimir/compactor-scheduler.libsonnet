@@ -57,11 +57,11 @@
     container.withPorts($.compactor_scheduler_ports) +
     container.withArgsMixin($.util.mapToFlags(args)) +
     container.withVolumeMountsMixin([volumeMount.new('compactor-scheduler-data', '/data')]) +
-    (if std.length(envmap) > 0 then container.withEnvMap(std.prune(envmap)) else {}) +
     $.util.resourcesRequests('100m', '512Mi') +
     $.util.resourcesLimits('500m', '1Gi') +
     $.util.readinessProbe +
-    $.tracing_env_mixin,
+    $.tracing_env_mixin +
+    (if std.length(envmap) > 0 then container.withEnvMap(std.prune(envmap)) else {}),
 
   compactor_scheduler_container::
     self.newCompactorSchedulerContainer('compactor-scheduler', $.compactor_scheduler_args, $.compactor_scheduler_env_map),
