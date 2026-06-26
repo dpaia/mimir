@@ -87,10 +87,8 @@
   compactor_scheduler_service: if !$._config.compactor_scheduler_enabled then null else
     self.newCompactorSchedulerService('compactor-scheduler', $.compactor_scheduler_statefulset),
 
-  newCompactorSchedulerPdb(name):: $.newMimirPdb(name),
-
   compactor_scheduler_pdb: if !$._config.compactor_scheduler_enabled then null else
-    $.newCompactorSchedulerPdb('compactor-scheduler'),
+    $.newMimirPdb('compactor-scheduler'),
 
   // Arguments added to compactors so they pull jobs from the scheduler instead of
   // planning locally.
