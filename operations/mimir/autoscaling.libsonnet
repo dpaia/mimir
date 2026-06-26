@@ -880,10 +880,7 @@
   // Compactors
   //
 
-  // Build a CPU-based ScaledObject for a compactor StatefulSet. container_name defaults to service_name
-  // (the single-compactor case where the StatefulSet and container share a name); pass it explicitly
-  // with extra_matchers (e.g. a pod selector) to scope the CPU query when several StatefulSets share a
-  // container name.
+  // Build a CPU-based ScaledObject for a compactor StatefulSet.
   newCompactorScaledObject(service_name, min_replicas, max_replicas, cpu_target_utilization, container_name=service_name, extra_matchers='')::
     local matchers = if extra_matchers == '' then '' else ',%s' % extra_matchers;
 

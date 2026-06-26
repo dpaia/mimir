@@ -1,6 +1,3 @@
-// The compactor-scheduler is an experimental, ring-less singleton that plans compaction
-// jobs and hands them out to compactors acting as scheduler-client workers. When enabled,
-// compactors pull jobs from the scheduler instead of planning them locally.
 {
   local container = $.core.v1.container,
   local statefulSet = $.apps.v1.statefulSet,
