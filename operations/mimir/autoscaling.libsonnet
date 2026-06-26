@@ -895,13 +895,11 @@
             |||
               1000 * sum (rate(container_cpu_usage_seconds_total{namespace="%(namespace)s",container="%(container)s"%(matchers)s}[2h]))
               /
-              %(concurrency)d
+              max (mimir_compactor_max_concurrency{namespace="%(namespace)s"} or vector(1))
             ||| % {
               container: container_name,
               matchers: matchers,
               namespace: $._config.namespace,
-              // Normalize by the configured compaction concurrency, falling back to 1.
-              concurrency: std.max($._config.compactor_max_concurrency, 1),
             },
 
           // threshold is expected to be a string.

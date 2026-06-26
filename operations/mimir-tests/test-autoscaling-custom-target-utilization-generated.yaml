@@ -2040,7 +2040,7 @@ spec:
       query: |
         1000 * sum (rate(container_cpu_usage_seconds_total{namespace="default",container="compactor"}[2h]))
         /
-        1
+        max (mimir_compactor_max_concurrency{namespace="default"} or vector(1))
       serverAddress: http://prometheus.default:9090/prometheus
       threshold: "700"
     name: cortex_compactor_cpu_hpa_default
