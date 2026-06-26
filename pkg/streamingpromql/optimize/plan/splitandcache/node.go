@@ -173,25 +173,26 @@ func (c *Cache) MinimumRequiredPlanVersion(_ types.QueryTimeRange) (planning.Que
 }
 
 type CacheMaterializer struct {
-	cache          caching.Backend
-	limitsProvider LimitsProvider
-	minCacheExtent time.Duration
+	cache           caching.Backend
+	prefixGenerator caching.PrefixGenerator
+	limitsProvider  LimitsProvider
+	minCacheExtent  time.Duration
 }
 
 func NewCacheMaterializer(baseCache cache.Cache, cachePrefixGenerator caching.PrefixGenerator, limitsProvider LimitsProvider, minCacheExtent time.Duration) *CacheMaterializer {
 	var backend caching.Backend
+	var prefixGenerator caching.PrefixGenerator
 
 	if baseCache != nil {
-		backend = caching.NewPrefixingCache(
-			caching.NewAdaptor(baseCache),
-			caching.VersioningAndItemTypePrefixGenerator(cachePrefixGenerator, cacheVersion, "MQEQR"),
-		)
+		backend = caching.NewAdaptor(baseCache)
+		prefixGenerator = caching.VersioningAndItemTypePrefixGenerator(cachePrefixGenerator, cacheVersion, "MQEQR")
 	}
 
 	return &CacheMaterializer{
-		cache:          backend,
-		limitsProvider: limitsProvider,
-		minCacheExtent: minCacheExtent,
+		cache:           backend,
+		prefixGenerator: prefixGenerator,
+		limitsProvider:  limitsProvider,
+		minCacheExtent:  minCacheExtent,
 	}
 }
 
@@ -216,6 +217,7 @@ func (m *CacheMaterializer) Materialize(ctx context.Context, n planning.Node, ma
 
 	operator := newCacheOperator(
 		m.cache,
+		m.prefixGenerator,
 		materializer,
 		node.Inner,
 		timeRange,
