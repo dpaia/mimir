@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	grpc_metadata "google.golang.org/grpc/metadata"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/bucket"
@@ -110,10 +111,14 @@ type blocksStoreQueryableMetrics struct {
 	blocksWithCompactorShardButIncompatibleQueryShard prometheus.Counter
 	// The total number of chunks received from store-gateways that were used to evaluate queries
 	chunksTotal prometheus.Counter
+
+	// compartmentsHit counts the read compartments queried per query. It is nil (and unobserved) when
+	// compartments are disabled.
+	compartmentsHit prometheus.Histogram
 }
 
-func newBlocksStoreQueryableMetrics(reg prometheus.Registerer) *blocksStoreQueryableMetrics {
-	return &blocksStoreQueryableMetrics{
+func newBlocksStoreQueryableMetrics(compartmentsCfg compartments.Config, reg prometheus.Registerer) *blocksStoreQueryableMetrics {
+	m := &blocksStoreQueryableMetrics{
 		storesHit: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:    "cortex_querier_storegateway_instances_hit_per_query",
 			Help:    "Number of store-gateway instances hit for a single query.",
@@ -142,6 +147,26 @@ func newBlocksStoreQueryableMetrics(reg prometheus.Registerer) *blocksStoreQuery
 			Help: "Number of chunks received from store gateways at query time.",
 		}),
 	}
+
+	// Only register the per-query compartments-hit histogram when compartments are enabled, mirroring the
+	// distributor's ingester-backend cortex_querier_compartments_hit_per_query.
+	if compartmentsCfg.Enabled {
+		m.compartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
+			Name: "cortex_querier_compartments_hit_per_query",
+			Help: "Number of read compartments queried for a single query.",
+			// The "storage" label denotes which query backend was queried, matching the convention of
+			// cortex_querier_queries_storage_type_total ("ingester" / "store-gateway").
+			ConstLabels: prometheus.Labels{"storage": "store-gateway"},
+			Buckets:     prometheus.LinearBuckets(1, 1, compartmentsCfg.Read.NumCompartments),
+		})
+	}
+
+	return m
+}
+
+type blocksStoreCompartment struct {
+	finder BlocksFinder
+	stores BlocksStoreSet
 }
 
 // BlocksStoreQueryable is a queryable which queries blocks storage via
@@ -149,8 +174,14 @@ func newBlocksStoreQueryableMetrics(reg prometheus.Registerer) *blocksStoreQuery
 type BlocksStoreQueryable struct {
 	services.Service
 
-	stores                   BlocksStoreSet
-	finder                   BlocksFinder
+	// compartments holds one block-query pipeline per read compartment, indexed by read compartment ID.
+	// It always has at least one element (compartment 0 when compartments are disabled).
+	compartments []blocksStoreCompartment
+
+	// router narrows a query to the read compartments that can hold the selected metric names. It is nil
+	// when compartments are disabled, in which case all queries go to the single compartment.
+	router *compartments.Router
+
 	consistency              *BlocksConsistency
 	logger                   log.Logger
 	queryStoreAfter          time.Duration
@@ -159,15 +190,15 @@ type BlocksStoreQueryable struct {
 	streamingChunksBatchSize uint64
 
 	// Subservices manager.
-	subservices        *services.Manager
+	subservicesManager *services.Manager
 	subservicesWatcher *services.FailureWatcher
 	dynamicReplication storegateway.DynamicReplication
 }
 
 func NewBlocksStoreQueryable(
-	stores BlocksStoreSet,
+	stores []blocksStoreCompartment,
+	compartmentsCfg compartments.Config,
 	dynamicReplication storegateway.DynamicReplication,
-	finder BlocksFinder,
 	consistency *BlocksConsistency,
 	limits BlocksStoreLimits,
 	queryStoreAfter time.Duration,
@@ -175,21 +206,41 @@ func NewBlocksStoreQueryable(
 	logger log.Logger,
 	reg prometheus.Registerer,
 ) (*BlocksStoreQueryable, error) {
-	manager, err := services.NewManager(stores, finder)
+	if len(stores) == 0 {
+		return nil, errors.New("blocks storage queryable requires at least one compartment")
+	}
+
+	// The router narrows a query to the compartments owning the selected metric names; it is nil when
+	// compartments are disabled (queries then go to the single compartment). Its compartment IDs index the
+	// stores slice, so the counts must match to avoid an out-of-range access at query time.
+	var router *compartments.Router
+	if compartmentsCfg.Enabled {
+		router = compartments.NewRouter(compartmentsCfg.Read.NumCompartments)
+		if router.NumCompartments() != len(stores) {
+			return nil, errors.Errorf("blocks storage queryable has %d compartments but the router expects %d", len(stores), router.NumCompartments())
+		}
+	}
+
+	subservices := make([]services.Service, 0, len(stores)*2)
+	for _, c := range stores {
+		subservices = append(subservices, c.stores, c.finder)
+	}
+
+	subservicesManager, err := services.NewManager(subservices...)
 	if err != nil {
 		return nil, errors.Wrap(err, "register blocks storage queryable subservices")
 	}
 
 	q := &BlocksStoreQueryable{
-		stores:                   stores,
+		compartments:             stores,
+		router:                   router,
 		dynamicReplication:       dynamicReplication,
-		finder:                   finder,
 		consistency:              consistency,
 		queryStoreAfter:          queryStoreAfter,
 		logger:                   logger,
-		subservices:              manager,
+		subservicesManager:       subservicesManager,
 		subservicesWatcher:       services.NewFailureWatcher(),
-		metrics:                  newBlocksStoreQueryableMetrics(reg),
+		metrics:                  newBlocksStoreQueryableMetrics(compartmentsCfg, reg),
 		limits:                   limits,
 		streamingChunksBatchSize: streamingChunksBatchSize,
 	}
@@ -199,28 +250,12 @@ func NewBlocksStoreQueryable(
 	return q, nil
 }
 
-func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegateway.Config, storageCfg mimir_tsdb.BlocksStorageConfig, limits BlocksStoreLimits, logger log.Logger, reg prometheus.Registerer) (*BlocksStoreQueryable, error) {
-	var stores BlocksStoreSet
-
-	finder, err := newBlocksStoreQueryableFinder(storageCfg.Bucket, storageCfg, limits, logger, reg)
-	if err != nil {
-		return nil, err
-	}
-
-	storesRingCfg := gatewayCfg.ShardingRing.ToRingConfig()
-	storesRingBackend, err := kv.NewClient(
-		storesRingCfg.KVStore,
-		ring.GetCodec(),
-		kv.RegistererWithKVName(prometheus.WrapRegistererWithPrefix("cortex_", reg), "querier-store-gateway"),
-		logger,
-	)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create store-gateway ring backend")
-	}
-
-	storesRing, err := ring.NewWithStoreClientAndStrategy(storesRingCfg, storegateway.RingNameForClient, storegateway.RingKey, storesRingBackend, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), prometheus.WrapRegistererWithPrefix("cortex_", reg), logger)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create store-gateway ring client")
+func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegateway.Config, storageCfg mimir_tsdb.BlocksStorageConfig, compartmentsCfg compartments.Config, limits BlocksStoreLimits, logger log.Logger, reg prometheus.Registerer) (*BlocksStoreQueryable, error) {
+	// The configured bucket name must carry the read-compartment placeholder so each compartment resolves
+	// to its own bucket; this is validated in the Mimir config for the components that query blocks.
+	numCompartments := 1
+	if compartmentsCfg.Enabled {
+		numCompartments = compartmentsCfg.Read.NumCompartments
 	}
 
 	var dynamicReplication storegateway.DynamicReplication = storegateway.NewNopDynamicReplication(gatewayCfg.ShardingRing.ReplicationFactor)
@@ -233,11 +268,6 @@ func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegatewa
 		)
 	}
 
-	stores, err = newBlocksStoreReplicationSet(storesRing, randomLoadBalancing, dynamicReplication, querierCfg.PreferAvailabilityZones, limits, querierCfg.StoreGatewayClient, logger, reg)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create store set")
-	}
-
 	consistency := NewBlocksConsistency(
 		// Exclude blocks which have been recently uploaded, in order to give enough time to store-gateways
 		// to discover and load them (3 times the sync interval).
@@ -245,19 +275,75 @@ func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegatewa
 		reg,
 	)
 
+	// A single store-gateway ring KV backend is shared by all compartments; each compartment's ring reads
+	// its own key from it.
+	storesRingCfg := gatewayCfg.ShardingRing.ToRingConfig()
+	storesRingBackend, err := kv.NewClient(
+		storesRingCfg.KVStore,
+		ring.GetCodec(),
+		kv.RegistererWithKVName(prometheus.WrapRegistererWithPrefix("cortex_", reg), "querier-store-gateway"),
+		logger,
+	)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to create store-gateway ring backend")
+	}
+
+	stores := make([]blocksStoreCompartment, numCompartments)
+	for idx := range stores {
+		var (
+			storeReg  = reg
+			bucketCfg = storageCfg.Bucket
+			ringName  = storegateway.RingNameForClient
+			ringKey   = storegateway.RingKey
+		)
+
+		// cacheBucketID prefixes every metadata cache key. It should be "blocks", but without compartments
+		// we keep it empty to not cause a massive cache invalidation when rolling out the Mimir version
+		// introducing the bucket ID; this is fine as far as every other caching bucket uses its own unique
+		// ID. With compartments each compartment reads a different bucket through a shared cache, so its
+		// keys must be scoped by a compartment-specific ID or compartments collide on identical paths.
+		cacheBucketID := ""
+
+		if compartmentsCfg.Enabled {
+			storeReg = prometheus.WrapRegistererWith(prometheus.Labels{"read_compartment": strconv.Itoa(idx)}, reg)
+			bucketCfg = storageCfg.Bucket.ReadCompartmentConfig(idx)
+			cacheBucketID = compartments.ReadCompartmentCacheID(idx, "blocks")
+			ringName = compartments.ReadCompartmentRingName(idx, storegateway.RingNameForClient)
+			ringKey = compartments.ReadCompartmentRingKey(idx, storegateway.RingKey)
+		}
+
+		finder, err := newBlocksStoreQueryableFinder(cacheBucketID, bucketCfg, storageCfg, limits, logger, storeReg)
+		if err != nil {
+			return nil, err
+		}
+
+		storesRing, err := ring.NewWithStoreClientAndStrategy(storesRingCfg, ringName, ringKey, storesRingBackend, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), prometheus.WrapRegistererWithPrefix("cortex_", storeReg), logger)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to create store-gateway ring client")
+		}
+
+		storeSet, err := newBlocksStoreReplicationSet(storesRing, randomLoadBalancing, dynamicReplication, querierCfg.PreferAvailabilityZones, limits, querierCfg.StoreGatewayClient, logger, storeReg)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to create store set")
+		}
+
+		stores[idx] = blocksStoreCompartment{finder: finder, stores: storeSet}
+	}
+
 	streamingBufferSize := querierCfg.StreamingChunksPerStoreGatewaySeriesBufferSize
 
-	return NewBlocksStoreQueryable(stores, dynamicReplication, finder, consistency, limits, querierCfg.QueryStoreAfter, streamingBufferSize, logger, reg)
+	return NewBlocksStoreQueryable(stores, compartmentsCfg, dynamicReplication, consistency, limits, querierCfg.QueryStoreAfter, streamingBufferSize, logger, reg)
 }
 
 // newBlocksStoreQueryableFinder creates a BucketIndexBlocksFinder over the given bucket config.
-func newBlocksStoreQueryableFinder(bucketCfg bucket.Config, storageCfg mimir_tsdb.BlocksStorageConfig, limits BlocksStoreLimits, logger log.Logger, reg prometheus.Registerer) (BlocksFinder, error) {
+func newBlocksStoreQueryableFinder(cacheBucketID string, bucketCfg bucket.Config, storageCfg mimir_tsdb.BlocksStorageConfig, limits BlocksStoreLimits, logger log.Logger, reg prometheus.Registerer) (BlocksFinder, error) {
 	bucketClient, err := bucket.NewClient(context.Background(), bucketCfg, "querier", logger, reg)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create bucket client")
 	}
 
 	cachingBucket, err := mimir_tsdb.NewMetadataCachingBucket(
+		cacheBucketID,
 		storageCfg.BucketStore.MetadataCache,
 		bucketClient,
 		logger,
@@ -280,9 +366,9 @@ func newBlocksStoreQueryableFinder(bucketCfg bucket.Config, storageCfg mimir_tsd
 }
 
 func (q *BlocksStoreQueryable) starting(ctx context.Context) error {
-	q.subservicesWatcher.WatchManager(q.subservices)
+	q.subservicesWatcher.WatchManager(q.subservicesManager)
 
-	if err := services.StartManagerAndAwaitHealthy(ctx, q.subservices); err != nil {
+	if err := services.StartManagerAndAwaitHealthy(ctx, q.subservicesManager); err != nil {
 		return errors.Wrap(err, "unable to start blocks storage queryable subservices")
 	}
 
@@ -301,7 +387,7 @@ func (q *BlocksStoreQueryable) running(ctx context.Context) error {
 }
 
 func (q *BlocksStoreQueryable) stopping(_ error) error {
-	return services.StopManagerAndAwaitStopped(context.Background(), q.subservices)
+	return services.StopManagerAndAwaitStopped(context.Background(), q.subservicesManager)
 }
 
 // Querier returns a new Querier on the storage.
@@ -313,8 +399,8 @@ func (q *BlocksStoreQueryable) Querier(mint, maxt int64) (storage.Querier, error
 	return &blocksStoreQuerier{
 		minT:                     mint,
 		maxT:                     maxt,
-		finder:                   q.finder,
-		stores:                   q.stores,
+		compartments:             q.compartments,
+		router:                   q.router,
 		dynamicReplication:       q.dynamicReplication,
 		metrics:                  q.metrics,
 		limits:                   q.limits,
@@ -327,8 +413,8 @@ func (q *BlocksStoreQueryable) Querier(mint, maxt int64) (storage.Querier, error
 
 type blocksStoreQuerier struct {
 	minT, maxT               int64
-	finder                   BlocksFinder
-	stores                   BlocksStoreSet
+	compartments             []blocksStoreCompartment
+	router                   *compartments.Router
 	dynamicReplication       storegateway.DynamicReplication
 	metrics                  *blocksStoreQueryableMetrics
 	consistency              *BlocksConsistency
@@ -377,24 +463,28 @@ func (q *blocksStoreQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 	}
 
 	var (
-		resNameSets       = [][]string{}
-		resWarnings       annotations.Annotations
 		convertedMatchers = convertMatchersToLabelMatcher(matchers)
+
+		resMtx      sync.Mutex
+		resNameSets = [][]string{}
+		resWarnings annotations.Annotations
 	)
 
-	queryF := func(clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
+	queryF := func(ctx context.Context, clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
 		nameSets, warnings, queriedBlocks, err := q.fetchLabelNamesFromStore(ctx, clients, minT, maxT, tenantID, hints, convertedMatchers, indexMeta)
 		if err != nil {
 			return nil, err
 		}
 
+		resMtx.Lock()
 		resNameSets = append(resNameSets, nameSets...)
 		resWarnings.Merge(warnings)
+		resMtx.Unlock()
 
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryWithConsistencyCheck(ctx, spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		return nil, nil, err
 	}
 
@@ -422,23 +512,26 @@ func (q *blocksStoreQuerier) LabelValues(ctx context.Context, name string, hints
 	}
 
 	var (
+		resMtx       sync.Mutex
 		resValueSets = [][]string{}
 		resWarnings  annotations.Annotations
 	)
 
-	queryF := func(clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
+	queryF := func(ctx context.Context, clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
 		valueSets, warnings, queriedBlocks, err := q.fetchLabelValuesFromStore(ctx, name, clients, minT, maxT, tenantID, hints, matchers, indexMeta)
 		if err != nil {
 			return nil, err
 		}
 
+		resMtx.Lock()
 		resValueSets = append(resValueSets, valueSets...)
 		resWarnings.Merge(warnings)
+		resMtx.Unlock()
 
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryWithConsistencyCheck(ctx, spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		return nil, nil, err
 	}
 
@@ -466,11 +559,13 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 
 	var (
 		convertedMatchers = convertMatchersToLabelMatcher(matchers)
-		resSeriesSets     = []storage.SeriesSet(nil)
-		resWarnings       annotations.Annotations
-		resStreamReaders  []*storeGatewayStreamReader
-		chunkEstimators   []func() int
 		queryLimiter      = limiter.QueryLimiterFromContextWithFallback(ctx)
+
+		resMtx             sync.Mutex
+		resSeriesSets      = []storage.SeriesSet(nil)
+		resWarnings        annotations.Annotations
+		resStreamReaders   []*storeGatewayStreamReader
+		resChunkEstimators []func() int
 	)
 
 	shard, _, err := sharding.ShardFromMatchers(matchers)
@@ -483,22 +578,29 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 		return storage.ErrSeriesSet(err)
 	}
 
-	queryF := func(clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
+	queryF := func(ctx context.Context, clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error) {
 		seriesSets, queriedBlocks, warnings, streamReaders, chunkEstimator, err := q.fetchSeriesFromStores(ctx, sp, clients, minT, maxT, tenantID, convertedMatchers, memoryTracker, indexMeta)
 		if err != nil {
 			return nil, err
 		}
 
+		resMtx.Lock()
 		resSeriesSets = append(resSeriesSets, seriesSets...)
 		resWarnings.Merge(warnings)
 		resStreamReaders = append(resStreamReaders, streamReaders...)
-		chunkEstimators = append(chunkEstimators, chunkEstimator)
+		resChunkEstimators = append(resChunkEstimators, chunkEstimator)
+		resMtx.Unlock()
 
 		return queriedBlocks, nil
 	}
 
-	err = q.queryWithConsistencyCheck(ctx, spanLog, minT, maxT, tenantID, shard, queryF)
+	err = q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, shard, queryF)
 	if err != nil {
+		// Streams opened for already-queried compartments have not been handed to startBuffering yet, so
+		// close them here to avoid leaking store-gateway streams when a compartment fails.
+		for _, r := range resStreamReaders {
+			r.Close()
+		}
 		return storage.ErrSeriesSet(err)
 	}
 
@@ -513,7 +615,7 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 		spanLog.DebugLog("msg", "streaming started, waiting for chunks estimates")
 
 		chunksEstimate := 0
-		for _, chunkEstimator := range chunkEstimators {
+		for _, chunkEstimator := range resChunkEstimators {
 			chunksEstimate += chunkEstimator()
 		}
 
@@ -552,31 +654,38 @@ func (q *blocksStoreQuerier) startBuffering(streamReaders []*storeGatewayStreamR
 	return nil
 }
 
-type queryFunc func(clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error)
+type queryFunc func(ctx context.Context, clients map[BlocksStoreClient][]ulid.ULID, minT, maxT int64, indexMeta *bucketindex.Metadata) ([]ulid.ULID, error)
+
+// storeGatewayQueryStats is the per-compartment contribution to the per-query store-gateway histograms.
+// queryWithConsistencyCheck returns it (rather than observing the histograms itself) so the caller can
+// observe the totals once per query when the query fans out across compartments.
+type storeGatewayQueryStats struct {
+	storesHit int  // number of distinct store-gateway instances queried
+	refetches int  // number of retries due to missing blocks
+	queried   bool // whether the block store was actually queried (true only on the success path)
+}
 
 func (q *blocksStoreQuerier) queryWithConsistencyCheck(
-	ctx context.Context, spanLog *spanlogger.SpanLogger, minT, maxT int64, tenantID string, shard *sharding.ShardSelector, queryF queryFunc,
-) (returnErr error) {
+	ctx context.Context, spanLog *spanlogger.SpanLogger, finder BlocksFinder, stores BlocksStoreSet, minT, maxT int64, tenantID string, shard *sharding.ShardSelector, queryF queryFunc,
+) (stats storeGatewayQueryStats, returnErr error) {
 	now := time.Now()
 
 	if !ShouldQueryBlockStore(q.queryStoreAfter, now, minT) {
-		q.metrics.storesHit.Observe(0)
 		spanLog.DebugLog("msg", "not querying block store; query time range begins after the query-store-after limit")
-		return nil
+		return storeGatewayQueryStats{}, nil
 	}
 
 	maxT = clampMaxTime(spanLog, maxT, now.UnixMilli(), -q.queryStoreAfter, "query store after")
 
 	// Find the list of blocks we need to query given the time range.
-	knownBlocks, indexMeta, err := q.finder.GetBlocks(ctx, tenantID, minT, maxT)
+	knownBlocks, indexMeta, err := finder.GetBlocks(ctx, tenantID, minT, maxT)
 	if err != nil {
-		return err
+		return storeGatewayQueryStats{}, err
 	}
 
 	if len(knownBlocks) == 0 {
-		q.metrics.storesHit.Observe(0)
 		spanLog.DebugLog("msg", "no blocks found")
-		return nil
+		return storeGatewayQueryStats{}, nil
 	}
 
 	q.metrics.blocksFound.Add(float64(len(knownBlocks)))
@@ -618,7 +727,7 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 	for attempt := 1; attempt <= q.dynamicReplication.MaxReplicationFactor(); attempt++ {
 		// Find the set of store-gateway instances having the blocks. The exclude parameter is the
 		// map of blocks queried so far, with the list of store-gateway addresses for each block.
-		clients, err := q.stores.GetClientsFor(tenantID, remainingBlocks, attemptedBlocks)
+		clients, err := stores.GetClientsFor(tenantID, remainingBlocks, attemptedBlocks)
 		if err != nil {
 			// If it's a retry and we get an error, it means there are no more store-gateways left
 			// from which running another attempt, so we're just stopping retrying.
@@ -627,15 +736,15 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 				break
 			}
 
-			return err
+			return storeGatewayQueryStats{}, err
 		}
 		spanLog.DebugLog("msg", "found store-gateway instances to query", "num instances", len(clients), "attempt", attempt)
 
 		// Fetch series from stores. If an error occur we do not retry because retries
 		// are only meant to cover missing blocks.
-		queriedBlocks, err := queryF(clients, minT, maxT, indexMeta)
+		queriedBlocks, err := queryF(ctx, clients, minT, maxT, indexMeta)
 		if err != nil {
-			return err
+			return storeGatewayQueryStats{}, err
 		}
 		spanLog.DebugLog("msg", "received series from all store-gateways", "queried blocks", strings.Join(convertULIDsToString(queriedBlocks), " "))
 
@@ -652,10 +761,7 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 		// The next attempt should just query the missing blocks.
 		remainingBlocks = consistencyTracker.Check(queriedBlocks)
 		if len(remainingBlocks) == 0 {
-			q.metrics.storesHit.Observe(float64(len(touchedStores)))
-			q.metrics.refetches.Observe(float64(attempt - 1))
-
-			return nil
+			return storeGatewayQueryStats{storesHit: len(touchedStores), refetches: attempt - 1, queried: true}, nil
 		}
 
 		spanLog.DebugLog("msg", "couldn't query all blocks", "attempt", attempt, "missing blocks", strings.Join(convertULIDsToString(remainingBlocks.GetULIDs()), " "))
@@ -664,7 +770,74 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 	// We've not been able to query all expected blocks after all retries.
 	err = newStoreConsistencyCheckFailedError(remainingBlocks.GetULIDs())
 	level.Warn(util_log.WithContext(ctx, spanLog)).Log("msg", "failed consistency check after all attempts", "err", err)
-	return err
+	return storeGatewayQueryStats{}, err
+}
+
+// targetCompartments returns the read compartments to query for the given matchers and observes the
+// per-query compartments-hit metric. With compartments disabled it returns the single compartment 0.
+func (q *blocksStoreQuerier) targetCompartments(tenantID string, matchers []*labels.Matcher) []int {
+	if q.router == nil {
+		return []int{0}
+	}
+
+	readCompartmentIDs := q.router.CompartmentsForMatchers(tenantID, matchers)
+	q.metrics.compartmentsHit.Observe(float64(len(readCompartmentIDs)))
+	return readCompartmentIDs
+}
+
+// forEachCompartment runs fn for each targeted compartment. With a single target it runs inline (no
+// goroutine), so the compartments-disabled path is unchanged. With several, it runs them concurrently
+// and returns the first error, cancelling the in-flight siblings through the shared context.
+func (q *blocksStoreQuerier) forEachCompartment(ctx context.Context, targets []int, fn func(ctx context.Context, c blocksStoreCompartment) error) error {
+	if len(targets) == 1 {
+		return fn(ctx, q.compartments[targets[0]])
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	for _, c := range targets {
+		g.Go(func() error {
+			return fn(gCtx, q.compartments[c])
+		})
+	}
+	return g.Wait()
+}
+
+// queryCompartmentsWithConsistencyCheck runs queryWithConsistencyCheck against each targeted compartment
+// (concurrently when there is more than one) and, on success, observes the per-query store-gateway
+// histograms once for the whole query, summed across the compartments that were queried. Observing here
+// rather than per compartment keeps the "_per_query" metrics single-observation-per-query when a query
+// fans out.
+func (q *blocksStoreQuerier) queryCompartmentsWithConsistencyCheck(ctx context.Context, targets []int, spanLog *spanlogger.SpanLogger, minT, maxT int64, tenantID string, shard *sharding.ShardSelector, queryF queryFunc) error {
+	var (
+		statsMtx   sync.Mutex
+		storesHit  int
+		refetches  int
+		anyQueried bool
+	)
+
+	err := q.forEachCompartment(ctx, targets, func(ctx context.Context, c blocksStoreCompartment) error {
+		stats, err := q.queryWithConsistencyCheck(ctx, spanLog, c.finder, c.stores, minT, maxT, tenantID, shard, queryF)
+		if err != nil {
+			return err
+		}
+
+		statsMtx.Lock()
+		storesHit += stats.storesHit
+		refetches += stats.refetches
+		anyQueried = anyQueried || stats.queried
+		statsMtx.Unlock()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	q.metrics.storesHit.Observe(float64(storesHit))
+	// refetches is only meaningful (and was historically only observed) when the block store was queried.
+	if anyQueried {
+		q.metrics.refetches.Observe(float64(refetches))
+	}
+	return nil
 }
 
 type storeConsistencyCheckFailedErr struct {

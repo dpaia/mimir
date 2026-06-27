@@ -84,21 +84,28 @@ func ReplaceWriteCompartment(s string, writeCompartmentID int) string {
 	return strings.ReplaceAll(s, WriteCompartmentIDPlaceholder, strconv.Itoa(writeCompartmentID))
 }
 
-// readCompartmentRingSuffix builds the "-rc-<id>" suffix appended to a ring key or name to
-// scope it to a single read compartment. A suffix is used for consistency with how the read
-// compartment ID is appended elsewhere (e.g. Kubernetes resource names, offset filenames).
-func readCompartmentRingSuffix(compartmentID int) string {
+// readCompartmentSuffix builds the "-rc-<id>" suffix appended to a name to scope it to a single read
+// compartment. A suffix is used for consistency with how the read compartment ID is appended elsewhere
+// (e.g. Kubernetes resource names, offset filenames).
+func readCompartmentSuffix(compartmentID int) string {
 	return "-rc-" + strconv.Itoa(compartmentID)
 }
 
 // ReadCompartmentRingKey returns the KVStore key for the partition ring of the given read
 // compartment, derived from the non-compartment ring key.
 func ReadCompartmentRingKey(compartmentID int, ringKey string) string {
-	return ringKey + readCompartmentRingSuffix(compartmentID)
+	return ringKey + readCompartmentSuffix(compartmentID)
 }
 
 // ReadCompartmentRingName returns the ring name for the given read compartment, derived from the
 // non-compartment ring name.
 func ReadCompartmentRingName(compartmentID int, ringName string) string {
-	return ringName + readCompartmentRingSuffix(compartmentID)
+	return ringName + readCompartmentSuffix(compartmentID)
+}
+
+// ReadCompartmentCacheID returns the cache bucket ID for the given read compartment, derived from the
+// non-compartment cache bucket ID. The cache bucket ID prefixes every cache key, isolating each read
+// compartment's entries in a shared cache.
+func ReadCompartmentCacheID(compartmentID int, cacheID string) string {
+	return cacheID + readCompartmentSuffix(compartmentID)
 }

@@ -70,3 +70,8 @@ func TestReadCompartmentRingKeyAndName(t *testing.T) {
 	assert.Equal(t, "partition-ring-rc-0", ReadCompartmentRingName(0, "partition-ring"))
 	assert.Equal(t, "partition-ring-rc-2", ReadCompartmentRingName(2, "partition-ring"))
 }
+
+func TestReadCompartmentCacheID(t *testing.T) {
+	assert.Equal(t, "blocks-rc-0", ReadCompartmentCacheID(0, "blocks"))
+	assert.Equal(t, "blocks-rc-3", ReadCompartmentCacheID(3, "blocks"))
+}

@@ -12,6 +12,12 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
     // Kafka topic produced/consumed per read compartment. Must contain the '<read-compartment-id>'
     // placeholder, which Mimir replaces with the read compartment index at runtime.
     compartments_ingest_storage_kafka_topic: 'ingest-rc-<read-compartment-id>',
+
+    // Blocks-storage bucket per read compartment. Must contain the '<read-compartment-id>' placeholder,
+    // which the querier replaces with each read compartment index to read that compartment's bucket (each
+    // read compartment's store-gateways and compactors own a dedicated bucket). Defaults to the
+    // non-compartment bucket name with a per-compartment suffix.
+    compartments_blocks_storage_bucket_name: '%s-rc-<read-compartment-id>' % $._config.blocks_storage_bucket_name,
   },
 
   assert $._config.compartments_read_count >= 1 : 'compartments_read_count must be >= 1',
